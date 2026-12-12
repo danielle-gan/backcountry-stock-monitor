@@ -17,7 +17,10 @@ STATE_FILE = Path("stock_state.json")
 # Look for Men's 10.5, including labels such as:
 # Men's 10.5 / Women's 12.0
 TARGET_SIZE = re.compile(
-    r"men['’]?\s*10\.5",
+    TARGET_SIZE = re.compile(
+    r"Mens\s*10\.5",
+    re.IGNORECASE
+)
     re.IGNORECASE
 )
 

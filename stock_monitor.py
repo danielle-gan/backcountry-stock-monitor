@@ -5,7 +5,7 @@ import sys
 from pathlib import Path
 
 import requests
-from playwright.sync_api import sync_playwright
+from bs4 import BeautifulSoup
 
 PRODUCT_URL = (
     "https://www.backcountry.com/"
@@ -14,19 +14,23 @@ PRODUCT_URL = (
 
 STATE_FILE = Path("stock_state.json")
 
-# Look for Men's 10.5, including labels such as:
-# Men's 10.5 / Women's 12.0
 TARGET_SIZE = re.compile(
-    r"Mens\s*10\.5",
+    r"Mens\s*10\.5\s*/\s*Womens\s*12\.0",
     re.IGNORECASE
 )
+
+SIZE_PATTERN = re.compile(
+    r"Mens\s*(\d+(?:\.5)?)\s*/\s*Womens\s*(\d+(?:\.5)?)",
+    re.IGNORECASE
+)
+
 
 def send_telegram(message):
     token = os.environ.get("TELEGRAM_BOT_TOKEN")
     chat_id = os.environ.get("TELEGRAM_CHAT_ID")
 
     if not token or not chat_id:
-        raise RuntimeError("Missing Telegram GitHub secrets.")
+        raise RuntimeError("Missing Telegram secrets.")
 
     response = requests.post(
         f"https://api.telegram.org/bot{token}/sendMessage",
@@ -44,156 +48,101 @@ def send_telegram(message):
 
 
 def check_stock():
-    with sync_playwright() as p:
-        browser = p.chromium.launch(headless=True)
+    headers = {
+        "User-Agent": (
+            "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 "
+            "like Mac OS X) AppleWebKit/605.1.15 "
+            "(KHTML, like Gecko) Version/17.0 "
+            "Mobile/15E148 Safari/604.1"
+        ),
+        "Accept-Language": "en-US,en;q=0.9"
+    }
 
-        page = browser.new_page(
-            user_agent=(
-                "Mozilla/5.0 (X11; Linux x86_64) "
-                "AppleWebKit/537.36 (KHTML, like Gecko) "
-                "Chrome/131.0.0.0 Safari/537.36"
-            )
+    try:
+        response = requests.get(
+            PRODUCT_URL,
+            headers=headers,
+            timeout=30
         )
 
-        try:
-            page.goto(
-                PRODUCT_URL,
-                wait_until="domcontentloaded",
-                timeout=60000
-            )
+        print("HTTP STATUS:", response.status_code)
 
-            page.wait_for_timeout(6000)
+        response.raise_for_status()
 
-            body = page.locator("body").inner_text()
+        soup = BeautifulSoup(response.text, "html.parser")
 
-            print("PAGE TITLE:", page.title())
-            print("PAGE TEXT:", body[:3000])
+        title = soup.title.get_text(strip=True) if soup.title else ""
+        body = soup.get_text(" ", strip=True)
 
-            if len(body.strip()) < 200:
-                print("Page appears blocked or unreadable.")
-                return "UNKNOWN"
+        print("PAGE TITLE:", title)
+        print("PAGE TEXT LENGTH:", len(body))
 
-            # Search the entire page for Men's 10.5.
-            if not TARGET_SIZE.search(body):
-                print("Men's 10.5 was not found on the page.")
-                return "UNKNOWN"
+        # Detect security challenges.
+        challenge_terms = [
+            "confirm you are human",
+            "complete the security check",
+            "verify you are human"
+        ]
 
-            print("Men's 10.5 FOUND on page!")
-
-            # Find the actual visible size control.
-            candidates = page.locator(
-                "button, [role='button'], "
-                "[role='radio'], label, option"
-            )
-
-            matching_controls = []
-
-            for i in range(min(candidates.count(), 500)):
-                item = candidates.nth(i)
-
-                try:
-                    if not item.is_visible():
-                        continue
-
-                    label = (
-                        item.inner_text(timeout=500) or ""
-                    ).strip()
-
-                    aria = (
-                        item.get_attribute("aria-label") or ""
-                    )
-
-                    value = (
-                        item.get_attribute("value") or ""
-                    )
-
-                    combined = f"{label} {aria} {value}"
-
-                    if TARGET_SIZE.search(combined):
-                        matching_controls.append(item)
-
-                except Exception:
-                    continue
-
-            if not matching_controls:
-                print(
-                    "Size text found, but no matching "
-                    "selectable control was identified."
-                )
-                return "UNKNOWN"
-
-            # Check whether the matching control is disabled.
-            for control in matching_controls:
-                try:
-                    disabled = control.is_disabled()
-
-                    aria_disabled = (
-                        control.get_attribute("aria-disabled")
-                    )
-
-                    if disabled or aria_disabled == "true":
-                        print("Target size is disabled.")
-                        return "OUT_OF_STOCK"
-
-                except Exception:
-                    continue
-
-            # Select the target size if it is a native option.
-            for control in matching_controls:
-                try:
-                    tag = control.evaluate(
-                        "(el) => el.tagName.toLowerCase()"
-                    )
-
-                    if tag == "option":
-                        select = control.locator("xpath=..")
-                        value = control.get_attribute("value")
-
-                        if value:
-                            select.select_option(value)
-                            break
-                    else:
-                        control.click(timeout=5000)
-                        break
-
-                except Exception as error:
-                    print("Could not select size:", error)
-                    return "UNKNOWN"
-
-            page.wait_for_timeout(1500)
-
-            # Confirm Add to Cart is enabled.
-            buttons = page.get_by_role(
-                "button",
-                name=re.compile(
-                    r"add to (bag|cart)",
-                    re.IGNORECASE
-                )
-            )
-
-            for i in range(min(buttons.count(), 10)):
-                button = buttons.nth(i)
-
-                try:
-                    if button.is_visible() and button.is_enabled():
-                        print("Add to Cart is enabled.")
-                        return "IN_STOCK"
-
-                except Exception:
-                    continue
-
-            print("Add to Cart is not enabled.")
-            return "OUT_OF_STOCK"
-
-        except Exception as error:
-            print(
-                f"Stock check error: {error}",
-                file=sys.stderr
-            )
+        if any(term in body.lower() for term in challenge_terms):
+            print("Security challenge detected.")
             return "UNKNOWN"
 
-        finally:
-            browser.close()
+        # Confirm we received the actual product page.
+        if "D2.ONE HV" not in title and "D2.ONE HV" not in body:
+            print("Product page not recognized.")
+            return "UNKNOWN"
+
+        if len(body) < 500:
+            print("Page content is too short.")
+            return "UNKNOWN"
+
+        # Include text and attributes from size controls.
+        control_text = []
+
+        for element in soup.find_all(
+            ["button", "option", "label", "input"]
+        ):
+            control_text.append(element.get_text(" ", strip=True))
+
+            for attribute in [
+                "aria-label",
+                "value",
+                "title"
+            ]:
+                value = element.get(attribute)
+
+                if value:
+                    control_text.append(str(value))
+
+        searchable_text = body + " " + " ".join(control_text)
+
+        sizes = set(
+            SIZE_PATTERN.findall(searchable_text)
+        )
+
+        print("SIZE OPTIONS FOUND:", sorted(sizes))
+
+        # Require recognizable size options before deciding.
+        if len(sizes) == 0:
+            print("Could not identify the size selector.")
+            return "UNKNOWN"
+
+        # Target size is present in the size options.
+        if TARGET_SIZE.search(searchable_text):
+            print("MEN'S 10.5 FOUND!")
+            return "IN_STOCK"
+
+        print("MEN'S 10.5 NOT FOUND.")
+        return "OUT_OF_STOCK"
+
+    except requests.RequestException as error:
+        print("Request error:", error, file=sys.stderr)
+        return "UNKNOWN"
+
+    except Exception as error:
+        print("Unexpected error:", error, file=sys.stderr)
+        return "UNKNOWN"
 
 
 def get_previous_status():
@@ -201,7 +150,6 @@ def get_previous_status():
         data = json.loads(
             STATE_FILE.read_text(encoding="utf-8")
         )
-
         return data.get("status")
 
     except (FileNotFoundError, json.JSONDecodeError):
@@ -219,8 +167,8 @@ def main():
     previous = get_previous_status()
     current = check_stock()
 
-    print(f"Previous status: {previous}")
-    print(f"Current status: {current}")
+    print("Previous status:", previous)
+    print("Current status:", current)
 
     if current == "IN_STOCK" and previous != "IN_STOCK":
         send_telegram(
@@ -230,11 +178,10 @@ def main():
             f"{PRODUCT_URL}"
         )
 
+        print("Telegram alert sent!")
+
     elif current == "UNKNOWN":
-        print(
-            "Could not verify availability. "
-            "No alert sent."
-        )
+        print("Could not verify availability. No alert sent.")
 
     save_status(current)
 

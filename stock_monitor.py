@@ -12,8 +12,14 @@ PRODUCT_URL = (
     "mad-rock-d2.one-hv-climbing-shoe"
 )
 
-TARGET_SIZE = re.compile(r"^10\.5$")
 STATE_FILE = Path("stock_state.json")
+
+# Look for Men's 10.5, including labels such as:
+# Men's 10.5 / Women's 12.0
+TARGET_SIZE = re.compile(
+    r"men['’]?\s*10\.5",
+    re.IGNORECASE
+)
 
 
 def send_telegram(message):
@@ -31,6 +37,7 @@ def send_telegram(message):
         },
         timeout=20
     )
+
     response.raise_for_status()
 
     if not response.json().get("ok"):
@@ -40,7 +47,14 @@ def send_telegram(message):
 def check_stock():
     with sync_playwright() as p:
         browser = p.chromium.launch(headless=True)
-        page = browser.new_page()
+
+        page = browser.new_page(
+            user_agent=(
+                "Mozilla/5.0 (X11; Linux x86_64) "
+                "AppleWebKit/537.36 (KHTML, like Gecko) "
+                "Chrome/131.0.0.0 Safari/537.36"
+            )
+        )
 
         try:
             page.goto(
@@ -48,22 +62,32 @@ def check_stock():
                 wait_until="domcontentloaded",
                 timeout=60000
             )
+
             page.wait_for_timeout(6000)
 
             body = page.locator("body").inner_text()
 
-            # A blocked or unreadable page is not proof of no stock.
+            print("PAGE TITLE:", page.title())
+            print("PAGE TEXT:", body[:3000])
+
             if len(body.strip()) < 200:
+                print("Page appears blocked or unreadable.")
                 return "UNKNOWN"
 
-            # Look for visible size choices.
+            # Search the entire page for Men's 10.5.
+            if not TARGET_SIZE.search(body):
+                print("Men's 10.5 was not found on the page.")
+                return "UNKNOWN"
+
+            print("Men's 10.5 FOUND on page!")
+
+            # Find the actual visible size control.
             candidates = page.locator(
                 "button, [role='button'], "
-                "[role='radio'], label"
+                "[role='radio'], label, option"
             )
 
-            size_options = []
-            target = None
+            matching_controls = []
 
             for i in range(min(candidates.count(), 500)):
                 item = candidates.nth(i)
@@ -76,79 +100,76 @@ def check_stock():
                         item.inner_text(timeout=500) or ""
                     ).strip()
 
-                    # Accept only controls displaying a standalone
-                    # shoe-size number, not arbitrary text.
-                    if re.fullmatch(
-                        r"\d{1,2}(?:\.5)?",
-                        label
-                    ):
-                        size_options.append(item)
+                    aria = (
+                        item.get_attribute("aria-label") or ""
+                    )
 
-                        if TARGET_SIZE.fullmatch(label):
-                            target = item
+                    value = (
+                        item.get_attribute("value") or ""
+                    )
 
-                except Exception:
-                    continue
+                    combined = f"{label} {aria} {value}"
 
-            # Also inspect native dropdowns.
-            selects = page.locator("select")
-
-            for i in range(min(selects.count(), 20)):
-                select = selects.nth(i)
-
-                try:
-                    if not select.is_visible():
-                        continue
-
-                    options = select.locator("option")
-
-                    for j in range(options.count()):
-                        option = options.nth(j)
-                        label = (
-                            option.inner_text() or ""
-                        ).strip()
-
-                        if TARGET_SIZE.fullmatch(label):
-                            if option.is_disabled():
-                                return "OUT_OF_STOCK"
-
-                            value = option.get_attribute("value")
-
-                            if value:
-                                select.select_option(value)
-                                target = select
-                                break
+                    if TARGET_SIZE.search(combined):
+                        matching_controls.append(item)
 
                 except Exception:
                     continue
 
-            if target is None:
-                if size_options:
-                    return "OUT_OF_STOCK"
-
-                return "UNKNOWN"
-
-            try:
-                if target.is_disabled():
-                    return "OUT_OF_STOCK"
-
-                # Select the requested size.
-                tag = target.evaluate(
-                    "(element) => element.tagName.toLowerCase()"
+            if not matching_controls:
+                print(
+                    "Size text found, but no matching "
+                    "selectable control was identified."
                 )
-
-                if tag != "select":
-                    target.click(timeout=5000)
-
-                page.wait_for_timeout(1500)
-
-            except Exception:
                 return "UNKNOWN"
 
-            # Confirm Add to Cart is enabled AFTER selecting 10.5.
+            # Check whether the matching control is disabled.
+            for control in matching_controls:
+                try:
+                    disabled = control.is_disabled()
+
+                    aria_disabled = (
+                        control.get_attribute("aria-disabled")
+                    )
+
+                    if disabled or aria_disabled == "true":
+                        print("Target size is disabled.")
+                        return "OUT_OF_STOCK"
+
+                except Exception:
+                    continue
+
+            # Select the target size if it is a native option.
+            for control in matching_controls:
+                try:
+                    tag = control.evaluate(
+                        "(el) => el.tagName.toLowerCase()"
+                    )
+
+                    if tag == "option":
+                        select = control.locator("xpath=..")
+                        value = control.get_attribute("value")
+
+                        if value:
+                            select.select_option(value)
+                            break
+                    else:
+                        control.click(timeout=5000)
+                        break
+
+                except Exception as error:
+                    print("Could not select size:", error)
+                    return "UNKNOWN"
+
+            page.wait_for_timeout(1500)
+
+            # Confirm Add to Cart is enabled.
             buttons = page.get_by_role(
                 "button",
-                name=re.compile(r"add to (bag|cart)", re.I)
+                name=re.compile(
+                    r"add to (bag|cart)",
+                    re.IGNORECASE
+                )
             )
 
             for i in range(min(buttons.count(), 10)):
@@ -156,14 +177,20 @@ def check_stock():
 
                 try:
                     if button.is_visible() and button.is_enabled():
+                        print("Add to Cart is enabled.")
                         return "IN_STOCK"
+
                 except Exception:
                     continue
 
+            print("Add to Cart is not enabled.")
             return "OUT_OF_STOCK"
 
         except Exception as error:
-            print(f"Stock check error: {error}", file=sys.stderr)
+            print(
+                f"Stock check error: {error}",
+                file=sys.stderr
+            )
             return "UNKNOWN"
 
         finally:
@@ -175,7 +202,9 @@ def get_previous_status():
         data = json.loads(
             STATE_FILE.read_text(encoding="utf-8")
         )
+
         return data.get("status")
+
     except (FileNotFoundError, json.JSONDecodeError):
         return None
 
@@ -203,7 +232,10 @@ def main():
         )
 
     elif current == "UNKNOWN":
-        print("Could not verify availability. No alert sent.")
+        print(
+            "Could not verify availability. "
+            "No alert sent."
+        )
 
     save_status(current)
 
